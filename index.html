@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chennai Flood Reporter</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    body { margin: 0; height: 100vh; display: flex; flex-direction: column; font-family: Arial, sans-serif; }
+    #top { padding: 10px; background: #0b5cad; color: white; display: flex; justify-content: space-between; align-items: center; }
+    #top button { background: white; color: #0b5cad; border: none; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
+    #map { flex: 1; }
+    #form { display: none; position: absolute; top: 60px; right: 12px; z-index: 1000; background: white;
+            padding: 12px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.3); width: 230px; }
+    #form p { margin: 8px 0 4px; }
+    #form input[type=text] { width: 100%; box-sizing: border-box; padding: 4px; }
+    #form button { margin-top: 10px; padding: 6px 12px; cursor: pointer; }
+    .legend { background: white; padding: 8px 10px; border-radius: 6px; line-height: 1.6; box-shadow: 0 1px 5px rgba(0,0,0,0.3); }
+    .popbtn { margin: 8px 6px 0 0; padding: 5px 8px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="top">
+    <span>Chennai Flood Reporter - click on the map to report a flooded spot</span>
+    <button id="clearBtn">Clear all reports</button>
+  </div>
+  <div id="map"></div>
+
+  <div id="form">
+    <b>Report flooded spot</b>
+    <p>Severity:</p>
+    <label><input type="radio" name="sev" value="1" checked> 1 - Ankle deep</label><br>
+    <label><input type="radio" name="sev" value="2"> 2 - Knee deep</label><br>
+    <label><input type="radio" name="sev" value="3"> 3 - Waist deep</label>
+    <p>Note (landmark):</p>
+    <input type="text" id="note" maxlength="80" placeholder="e.g. near signal">
+    <br>
+    <button id="saveBtn">Save</button>
+    <button id="cancelBtn">Cancel</button>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // Reports disappear after this many hours unless someone confirms them
+    var EXPIRY_HOURS = 6;
+
+    // 1. Create the map centred on Sholinganallur
+    var map = L.map('map').setView([12.90, 80.23], 13);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 19,
+      attribution: 'Tiles &copy; Esri'
+    }).addTo(map);
+
+    // 2. Colours and names for each severity level
+    var colors = { 1: 'green', 2: 'orange', 3: 'red' };
+    var names = { 1: 'Ankle deep', 2: 'Knee deep', 3: 'Waist deep' };
+
+    // 3. A layer that holds all report circles (easy to clear)
+    var layer = L.layerGroup().addTo(map);
+
+    // 4. Load saved reports from the browser
+    var reports = JSON.parse(localStorage.getItem('reports') || '[]');
+
+    // Give older saved reports the new fields
+    reports.forEach(function (r) {
+      if (!r.id) r.id = Date.now() + '-' + Math.floor(Math.random() * 100000);
+      if (!r.updatedAt) r.updatedAt = Date.now();
+      if (!r.confirmations) r.confirmations = 0;
+    });
+
+    function saveReports() {
+      localStorage.setItem('reports', JSON.stringify(reports));
+    }
+
+    // 5. Expiry: remove reports that are too old
+    function isExpired(r) {
+      return Date.now() - r.updatedAt > EXPIRY_HOURS * 60 * 60 * 1000;
+    }
+
+    function removeExpired() {
+      var before = reports.length;
+      reports = reports.filter(function (r) { return !isExpired(r); });
+      if (reports.length !== before) saveReports();
+      return reports.length !== before;
+    }
+
+    // 6. What is shown inside the popup of a circle
+    function popupContent(r) {
+      var box = document.createElement('div');
+
+      var line1 = document.createElement('div');
+      line1.textContent = 'Severity ' + r.severity + ' (' + names[r.severity] + ')' + (r.note ? ': ' + r.note : '');
+      box.appendChild(line1);
+
+      var line2 = document.createElement('div');
+      line2.textContent = 'Reported: ' + r.time;
+      box.appendChild(line2);
+
+      var line3 = document.createElement('div');
+      line3.textContent = 'Confirmed still flooded: ' + r.confirmations + ' time(s)';
+      box.appendChild(line3);
+
+      var stillBtn = document.createElement('button');
+      stillBtn.className = 'popbtn';
+      stillBtn.textContent = 'Still flooded';
+      stillBtn.onclick = function () {
+        r.confirmations += 1;
+        r.updatedAt = Date.now();   // keeps the report alive longer
+        saveReports();
+        drawAll();
+      };
+      box.appendChild(stillBtn);
+
+      var clearedBtn = document.createElement('button');
+      clearedBtn.className = 'popbtn';
+      clearedBtn.textContent = 'Cleared';
+      clearedBtn.onclick = function () {
+        reports = reports.filter(function (x) { return x.id !== r.id; });
+        saveReports();
+        drawAll();
+      };
+      box.appendChild(clearedBtn);
+
+      return box;
+    }
+
+    // 7. Draw one report on the map
+    function addMarker(r) {
+      L.circleMarker([r.lat, r.lng], {
+        color: colors[r.severity],
+        radius: 12,
+        fillOpacity: 0.6,
+        bubblingMouseEvents: false   // clicking a circle should not open the form
+      }).addTo(layer).bindPopup(function () { return popupContent(r); });
+    }
+
+    function drawAll() {
+      layer.clearLayers();
+      reports.forEach(addMarker);
+    }
+
+    removeExpired();
+    drawAll();
+
+    // Check for expired reports every minute
+    setInterval(function () {
+      if (removeExpired()) drawAll();
+    }, 60000);
+
+    // 8. Legend
+    var legend = L.control({ position: 'bottomleft' });
+    legend.onAdd = function () {
+      var div = L.DomUtil.create('div', 'legend');
+      div.innerHTML =
+        '<span style="color:green">&#9679;</span> 1 Ankle deep<br>' +
+        '<span style="color:orange">&#9679;</span> 2 Knee deep<br>' +
+        '<span style="color:red">&#9679;</span> 3 Waist deep';
+      return div;
+    };
+    legend.addTo(map);
+
+    // 9. Form handling
+    var pending = null;
+    var pendingMarker = null;
+
+    function closeForm() {
+      document.getElementById('form').style.display = 'none';
+      if (pendingMarker) { map.removeLayer(pendingMarker); pendingMarker = null; }
+      pending = null;
+    }
+
+    map.on('click', function (e) {
+      pending = e.latlng;
+      if (pendingMarker) map.removeLayer(pendingMarker);
+      pendingMarker = L.circleMarker(e.latlng, { color: 'blue', radius: 12, dashArray: '4', fillOpacity: 0.1 }).addTo(map);
+      document.getElementById('note').value = '';
+      document.getElementById('form').style.display = 'block';
+    });
+
+    document.getElementById('saveBtn').onclick = function () {
+      if (!pending) return;
+      var sev = document.querySelector('input[name=sev]:checked').value;
+      var r = {
+        id: Date.now() + '-' + Math.floor(Math.random() * 100000),
+        lat: pending.lat,
+        lng: pending.lng,
+        severity: Number(sev),
+        note: document.getElementById('note').value,
+        time: new Date().toLocaleString(),
+        updatedAt: Date.now(),
+        confirmations: 0
+      };
+      reports.push(r);
+      saveReports();
+      addMarker(r);
+      closeForm();
+    };
+
+    document.getElementById('cancelBtn').onclick = closeForm;
+
+    // 10. Clear all reports
+    document.getElementById('clearBtn').onclick = function () {
+      if (confirm('Delete all reports?')) {
+        reports = [];
+        saveReports();
+        layer.clearLayers();
+        closeForm();
+      }
+    };
+  </script>
+</body>
+</html>
