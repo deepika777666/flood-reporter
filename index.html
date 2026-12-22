@@ -7,7 +7,8 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <style>
     body { margin: 0; height: 100vh; display: flex; flex-direction: column; font-family: Arial, sans-serif; }
-    #top { padding: 10px; background: #0b5cad; color: white; }
+    #top { padding: 10px; background: #0b5cad; color: white; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    #top button { background: white; color: #0b5cad; border: none; padding: 6px 10px; border-radius: 4px; cursor: pointer; margin-left: 6px; }
     #status { padding: 4px 10px; font-size: 13px; background: #eef4fb; color: #333; }
     #status.error { background: #fde8e8; color: #a00; }
     #map { flex: 1; }
@@ -16,14 +17,25 @@
     #form p { margin: 8px 0 4px; }
     #form input[type=text] { width: 100%; box-sizing: border-box; padding: 4px; }
     #form button { margin-top: 10px; padding: 6px 12px; cursor: pointer; }
+    #routeInfo { display: none; position: absolute; bottom: 24px; right: 12px; z-index: 1000; background: white;
+                 padding: 10px 12px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.3); width: 270px; font-size: 14px; line-height: 1.4; }
+    #routeInfo div { margin-bottom: 6px; }
     .legend { background: white; padding: 8px 10px; border-radius: 6px; line-height: 1.6; box-shadow: 0 1px 5px rgba(0,0,0,0.3); }
     .popbtn { margin: 8px 6px 0 0; padding: 5px 8px; cursor: pointer; }
   </style>
 </head>
 <body>
-  <div id="top">Chennai Flood Reporter - click on the map to report a flooded spot</div>
+  <div id="top">
+    <span>Chennai Flood Reporter - click the map to report a flooded spot</span>
+    <span>
+      <button id="routeBtn">Check my route</button>
+      <button id="clearRouteBtn">Clear route</button>
+    </span>
+  </div>
   <div id="status">Connecting to database...</div>
   <div id="map"></div>
+
+  <div id="routeInfo"></div>
 
   <div id="form">
     <b>Report flooded spot</b>
@@ -59,6 +71,8 @@
 
     // Reports are hidden after this many hours unless someone confirms them
     var EXPIRY_HOURS = 6;
+    // A flood report counts as "on the route" if it is within this many metres
+    var FLOOD_NEAR_METERS = 100;
 
     function setStatus(text, isError) {
       var s = document.getElementById('status');
@@ -70,18 +84,23 @@
     var map = L.map('map').setView([12.90, 80.23], 13);
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19,
-      attribution: 'Tiles &copy; Esri'
+      attribution: 'Tiles &copy; Esri | Routes: OSRM'
     }).addTo(map);
 
     var colors = { 1: 'green', 2: 'orange', 3: 'red' };
     var names = { 1: 'Ankle deep', 2: 'Knee deep', 3: 'Waist deep' };
     var layer = L.layerGroup().addTo(map);
+    var routeLayer = L.layerGroup().addTo(map);
 
     var reports = [];     // all reports from the database
     var shownCount = 0;
 
     function isExpired(r) {
       return Date.now() - r.updatedAt > EXPIRY_HOURS * 60 * 60 * 1000;
+    }
+
+    function activeReports() {
+      return reports.filter(function (r) { return !isExpired(r); });
     }
 
     // ---- Popup shown when a circle is clicked ----
@@ -123,10 +142,10 @@
       return box;
     }
 
-    // ---- Draw everything ----
+    // ---- Draw all flood reports ----
     function drawAll() {
       layer.clearLayers();
-      var active = reports.filter(function (r) { return !isExpired(r); });
+      var active = activeReports();
       active.forEach(function (r) {
         L.circleMarker([r.lat, r.lng], {
           color: colors[r.severity],
@@ -153,8 +172,7 @@
 
     // Hide expired reports automatically (checked every minute)
     setInterval(function () {
-      var count = reports.filter(function (r) { return !isExpired(r); }).length;
-      if (count !== shownCount) drawAll();
+      if (activeReports().length !== shownCount) drawAll();
     }, 60000);
 
     // ---- Legend ----
@@ -169,7 +187,162 @@
     };
     legend.addTo(map);
 
-    // ---- Report form ----
+    // =====================================================
+    //  ROUTE CHECK
+    // =====================================================
+    var routeMode = 0;      // 0 = off, 1 = waiting for start, 2 = waiting for destination
+    var startPoint = null;
+
+    function showRouteMessage(lines) {
+      var box = document.getElementById('routeInfo');
+      box.innerHTML = '';
+      lines.forEach(function (text) {
+        var d = document.createElement('div');
+        d.textContent = text;
+        box.appendChild(d);
+      });
+      box.style.display = 'block';
+    }
+
+    // Convert a lat/lng to metres, relative to point p
+    function metersFrom(p, lat, lng) {
+      return {
+        x: (lng - p.lng) * 111320 * Math.cos(p.lat * Math.PI / 180),
+        y: (lat - p.lat) * 110540
+      };
+    }
+
+    // Shortest distance (metres) from point p to a route line. coords = [[lng, lat], ...]
+    function distanceToRoute(p, coords) {
+      var best = Infinity;
+      for (var i = 0; i < coords.length - 1; i++) {
+        var a = metersFrom(p, coords[i][1], coords[i][0]);
+        var b = metersFrom(p, coords[i + 1][1], coords[i + 1][0]);
+        var dx = b.x - a.x;
+        var dy = b.y - a.y;
+        var len2 = dx * dx + dy * dy;
+        var t = len2 === 0 ? 0 : Math.max(0, Math.min(1, -(a.x * dx + a.y * dy) / len2));
+        var cx = a.x + t * dx;
+        var cy = a.y + t * dy;
+        var d = Math.sqrt(cx * cx + cy * cy);
+        if (d < best) best = d;
+      }
+      return best;
+    }
+
+    function floodsNear(route, active) {
+      return active.filter(function (r) {
+        return distanceToRoute(r, route.geometry.coordinates) <= FLOOD_NEAR_METERS;
+      });
+    }
+
+    function toLatLngs(route) {
+      return route.geometry.coordinates.map(function (c) { return [c[1], c[0]]; });
+    }
+
+    async function checkRoute(start, end) {
+      showRouteMessage(['Finding routes...']);
+      var url = 'https://router.project-osrm.org/route/v1/driving/' +
+        start.lng + ',' + start.lat + ';' + end.lng + ',' + end.lat +
+        '?alternatives=true&overview=full&geometries=geojson';
+      try {
+        var res = await fetch(url);
+        var data = await res.json();
+        if (data.code !== 'Ok' || !data.routes || data.routes.length === 0) {
+          showRouteMessage(['No road route found between those two points. Try points closer to roads.']);
+          return;
+        }
+
+        var active = activeReports();
+        var list = data.routes.map(function (rt) {
+          var near = floodsNear(rt, active);
+          var score = near.reduce(function (sum, r) { return sum + r.severity; }, 0);
+          return { route: rt, near: near, score: score };
+        });
+
+        var fastest = list[0];
+        var best = list.slice().sort(function (a, b) {
+          return (a.score - b.score) || (a.route.duration - b.route.duration);
+        })[0];
+
+        drawRoutes(list, best, start, end);
+        showRouteResult(fastest, best);
+      } catch (err) {
+        showRouteMessage(['Could not get a route. The free routing server may be busy - try again in a minute.']);
+      }
+    }
+
+    function drawRoutes(list, best, start, end) {
+      routeLayer.clearLayers();
+
+      // other route options: grey dashed
+      list.forEach(function (item) {
+        if (item === best) return;
+        L.polyline(toLatLngs(item.route), { color: '#777', weight: 4, dashArray: '8 8' }).addTo(routeLayer);
+      });
+
+      // best route: thick line (green if clear, blue if not)
+      var line = L.polyline(toLatLngs(best.route), {
+        color: best.score === 0 ? '#1a8f3c' : '#0b5cad',
+        weight: 6
+      }).addTo(routeLayer);
+
+      // red rings around flooded spots that are near any route
+      var seen = {};
+      list.forEach(function (item) {
+        item.near.forEach(function (r) {
+          if (seen[r.id]) return;
+          seen[r.id] = true;
+          L.circle([r.lat, r.lng], { radius: FLOOD_NEAR_METERS, color: 'red', weight: 2, fillOpacity: 0.15, interactive: false })
+            .addTo(routeLayer);
+        });
+      });
+
+      L.circleMarker(start, { radius: 8, color: 'green', fillColor: 'green', fillOpacity: 1, interactive: false })
+        .bindTooltip('Start', { permanent: true, direction: 'top' }).addTo(routeLayer);
+      L.circleMarker(end, { radius: 8, color: 'black', fillColor: 'black', fillOpacity: 1, interactive: false })
+        .bindTooltip('Destination', { permanent: true, direction: 'top' }).addTo(routeLayer);
+
+      map.fitBounds(line.getBounds(), { padding: [50, 50] });
+    }
+
+    function showRouteResult(fastest, best) {
+      var km = (best.route.distance / 1000).toFixed(1);
+      var min = Math.round(best.route.duration / 60);
+      var lines = [];
+
+      if (best.score === 0 && fastest === best) {
+        lines.push('OK: Route looks clear. ' + km + ' km, about ' + min + ' min. No active flood reports within ' + FLOOD_NEAR_METERS + ' m of it.');
+      } else if (best.score === 0) {
+        var extra = Math.max(0, min - Math.round(fastest.route.duration / 60));
+        lines.push('Warning: the fastest route passes ' + fastest.near.length + ' flooded spot(s).');
+        lines.push('A clear alternative is shown in green: ' + km + ' km, about ' + min + ' min (' + extra + ' min longer).');
+      } else {
+        lines.push('Danger: every route option passes flooded spots. The safest one still has ' + best.near.length + ' flooded spot(s) nearby (red circles). Please take care or wait.');
+      }
+      lines.push('Grey dashed line = other route option. Times are estimates.');
+      showRouteMessage(lines);
+    }
+
+    function clearRoute() {
+      routeMode = 0;
+      startPoint = null;
+      routeLayer.clearLayers();
+      document.getElementById('routeInfo').style.display = 'none';
+    }
+
+    document.getElementById('routeBtn').onclick = function () {
+      closeForm();
+      clearRoute();
+      routeMode = 1;
+      showRouteMessage(['Step 1: click the START point on the map.']);
+    };
+
+    document.getElementById('clearRouteBtn').onclick = clearRoute;
+
+    // =====================================================
+    //  REPORT FORM
+    // =====================================================
     var pending = null;
     var pendingMarker = null;
 
@@ -180,6 +353,22 @@
     }
 
     map.on('click', function (e) {
+      // Route mode: the click picks start / destination instead of opening the form
+      if (routeMode === 1) {
+        startPoint = e.latlng;
+        routeLayer.clearLayers();
+        L.circleMarker(startPoint, { radius: 8, color: 'green', fillColor: 'green', fillOpacity: 1, interactive: false })
+          .bindTooltip('Start', { permanent: true, direction: 'top' }).addTo(routeLayer);
+        routeMode = 2;
+        showRouteMessage(['Step 2: now click the DESTINATION on the map.']);
+        return;
+      }
+      if (routeMode === 2) {
+        routeMode = 0;
+        checkRoute(startPoint, e.latlng);
+        return;
+      }
+
       pending = e.latlng;
       if (pendingMarker) map.removeLayer(pendingMarker);
       pendingMarker = L.circleMarker(e.latlng, { color: 'blue', radius: 12, dashArray: '4', fillOpacity: 0.1 }).addTo(map);
