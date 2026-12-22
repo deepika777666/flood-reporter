@@ -7,10 +7,11 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <style>
     body { margin: 0; height: 100vh; display: flex; flex-direction: column; font-family: Arial, sans-serif; }
-    #top { padding: 10px; background: #0b5cad; color: white; display: flex; justify-content: space-between; align-items: center; }
-    #top button { background: white; color: #0b5cad; border: none; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
+    #top { padding: 10px; background: #0b5cad; color: white; }
+    #status { padding: 4px 10px; font-size: 13px; background: #eef4fb; color: #333; }
+    #status.error { background: #fde8e8; color: #a00; }
     #map { flex: 1; }
-    #form { display: none; position: absolute; top: 60px; right: 12px; z-index: 1000; background: white;
+    #form { display: none; position: absolute; top: 90px; right: 12px; z-index: 1000; background: white;
             padding: 12px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.3); width: 230px; }
     #form p { margin: 8px 0 4px; }
     #form input[type=text] { width: 100%; box-sizing: border-box; padding: 4px; }
@@ -20,10 +21,8 @@
   </style>
 </head>
 <body>
-  <div id="top">
-    <span>Chennai Flood Reporter - click on the map to report a flooded spot</span>
-    <button id="clearBtn">Clear all reports</button>
-  </div>
+  <div id="top">Chennai Flood Reporter - click on the map to report a flooded spot</div>
+  <div id="status">Connecting to database...</div>
   <div id="map"></div>
 
   <div id="form">
@@ -40,51 +39,52 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script>
-    // Reports disappear after this many hours unless someone confirms them
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+    import { getFirestore, collection, addDoc, onSnapshot, updateDoc, deleteDoc, doc, increment }
+      from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+    // ---- Firebase setup ----
+    var firebaseConfig = {
+      apiKey: "AIzaSyA-4drlSFbuFo9ltqAddQXke-5m9lZVDog",
+      authDomain: "flood-reporter-b1c79.firebaseapp.com",
+      projectId: "flood-reporter-b1c79",
+      storageBucket: "flood-reporter-b1c79.firebasestorage.app",
+      messagingSenderId: "432663347744",
+      appId: "1:432663347744:web:f0ffbe9f139df1de64b245"
+    };
+    var app = initializeApp(firebaseConfig);
+    var db = getFirestore(app);
+    var reportsRef = collection(db, 'reports');
+
+    // Reports are hidden after this many hours unless someone confirms them
     var EXPIRY_HOURS = 6;
 
-    // 1. Create the map centred on Sholinganallur
+    function setStatus(text, isError) {
+      var s = document.getElementById('status');
+      s.textContent = text;
+      s.className = isError ? 'error' : '';
+    }
+
+    // ---- Map ----
     var map = L.map('map').setView([12.90, 80.23], 13);
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19,
       attribution: 'Tiles &copy; Esri'
     }).addTo(map);
 
-    // 2. Colours and names for each severity level
     var colors = { 1: 'green', 2: 'orange', 3: 'red' };
     var names = { 1: 'Ankle deep', 2: 'Knee deep', 3: 'Waist deep' };
-
-    // 3. A layer that holds all report circles (easy to clear)
     var layer = L.layerGroup().addTo(map);
 
-    // 4. Load saved reports from the browser
-    var reports = JSON.parse(localStorage.getItem('reports') || '[]');
+    var reports = [];     // all reports from the database
+    var shownCount = 0;
 
-    // Give older saved reports the new fields
-    reports.forEach(function (r) {
-      if (!r.id) r.id = Date.now() + '-' + Math.floor(Math.random() * 100000);
-      if (!r.updatedAt) r.updatedAt = Date.now();
-      if (!r.confirmations) r.confirmations = 0;
-    });
-
-    function saveReports() {
-      localStorage.setItem('reports', JSON.stringify(reports));
-    }
-
-    // 5. Expiry: remove reports that are too old
     function isExpired(r) {
       return Date.now() - r.updatedAt > EXPIRY_HOURS * 60 * 60 * 1000;
     }
 
-    function removeExpired() {
-      var before = reports.length;
-      reports = reports.filter(function (r) { return !isExpired(r); });
-      if (reports.length !== before) saveReports();
-      return reports.length !== before;
-    }
-
-    // 6. What is shown inside the popup of a circle
+    // ---- Popup shown when a circle is clicked ----
     function popupContent(r) {
       var box = document.createElement('div');
 
@@ -103,51 +103,61 @@
       var stillBtn = document.createElement('button');
       stillBtn.className = 'popbtn';
       stillBtn.textContent = 'Still flooded';
-      stillBtn.onclick = function () {
-        r.confirmations += 1;
-        r.updatedAt = Date.now();   // keeps the report alive longer
-        saveReports();
-        drawAll();
+      stillBtn.onclick = async function () {
+        try {
+          await updateDoc(doc(db, 'reports', r.id), { confirmations: increment(1), updatedAt: Date.now() });
+        } catch (err) { setStatus('Could not update: ' + err.code, true); }
       };
       box.appendChild(stillBtn);
 
       var clearedBtn = document.createElement('button');
       clearedBtn.className = 'popbtn';
       clearedBtn.textContent = 'Cleared';
-      clearedBtn.onclick = function () {
-        reports = reports.filter(function (x) { return x.id !== r.id; });
-        saveReports();
-        drawAll();
+      clearedBtn.onclick = async function () {
+        try {
+          await deleteDoc(doc(db, 'reports', r.id));
+        } catch (err) { setStatus('Could not delete: ' + err.code, true); }
       };
       box.appendChild(clearedBtn);
 
       return box;
     }
 
-    // 7. Draw one report on the map
-    function addMarker(r) {
-      L.circleMarker([r.lat, r.lng], {
-        color: colors[r.severity],
-        radius: 12,
-        fillOpacity: 0.6,
-        bubblingMouseEvents: false   // clicking a circle should not open the form
-      }).addTo(layer).bindPopup(function () { return popupContent(r); });
-    }
-
+    // ---- Draw everything ----
     function drawAll() {
       layer.clearLayers();
-      reports.forEach(addMarker);
+      var active = reports.filter(function (r) { return !isExpired(r); });
+      active.forEach(function (r) {
+        L.circleMarker([r.lat, r.lng], {
+          color: colors[r.severity],
+          radius: 12,
+          fillOpacity: 0.6,
+          bubblingMouseEvents: false
+        }).addTo(layer).bindPopup(function () { return popupContent(r); });
+      });
+      shownCount = active.length;
+      setStatus('Connected. Active flood reports: ' + active.length, false);
     }
 
-    removeExpired();
-    drawAll();
+    // ---- Live updates from the database ----
+    onSnapshot(reportsRef, function (snapshot) {
+      reports = snapshot.docs.map(function (d) {
+        var data = d.data();
+        data.id = d.id;
+        return data;
+      });
+      drawAll();
+    }, function (err) {
+      setStatus('Could not load reports (' + err.code + '). Check that the Firestore rules are published.', true);
+    });
 
-    // Check for expired reports every minute
+    // Hide expired reports automatically (checked every minute)
     setInterval(function () {
-      if (removeExpired()) drawAll();
+      var count = reports.filter(function (r) { return !isExpired(r); }).length;
+      if (count !== shownCount) drawAll();
     }, 60000);
 
-    // 8. Legend
+    // ---- Legend ----
     var legend = L.control({ position: 'bottomleft' });
     legend.onAdd = function () {
       var div = L.DomUtil.create('div', 'legend');
@@ -159,7 +169,7 @@
     };
     legend.addTo(map);
 
-    // 9. Form handling
+    // ---- Report form ----
     var pending = null;
     var pendingMarker = null;
 
@@ -177,11 +187,10 @@
       document.getElementById('form').style.display = 'block';
     });
 
-    document.getElementById('saveBtn').onclick = function () {
+    document.getElementById('saveBtn').onclick = async function () {
       if (!pending) return;
       var sev = document.querySelector('input[name=sev]:checked').value;
-      var r = {
-        id: Date.now() + '-' + Math.floor(Math.random() * 100000),
+      var data = {
         lat: pending.lat,
         lng: pending.lng,
         severity: Number(sev),
@@ -190,23 +199,16 @@
         updatedAt: Date.now(),
         confirmations: 0
       };
-      reports.push(r);
-      saveReports();
-      addMarker(r);
-      closeForm();
+      try {
+        await addDoc(reportsRef, data);
+        closeForm();
+      } catch (err) {
+        setStatus('Could not save report: ' + err.code, true);
+      }
     };
 
     document.getElementById('cancelBtn').onclick = closeForm;
-
-    // 10. Clear all reports
-    document.getElementById('clearBtn').onclick = function () {
-      if (confirm('Delete all reports?')) {
-        reports = [];
-        saveReports();
-        layer.clearLayers();
-        closeForm();
-      }
-    };
   </script>
 </body>
 </html>
+
